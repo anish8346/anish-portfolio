@@ -2,13 +2,6 @@ import * as THREE from "three";
 import { useRef, useMemo, useState, useEffect } from "react";
 import { Canvas, useFrame } from "@react-three/fiber";
 import { Environment } from "@react-three/drei";
-import {
-  BallCollider,
-  Physics,
-  RigidBody,
-  CylinderCollider,
-  RapierRigidBody,
-} from "@react-three/rapier";
 
 const IMAGE_URLS = [
   "/images/react2.webp",
@@ -24,94 +17,187 @@ const SPHERES = Array.from({ length: 22 }, (_, i) => ({
   scale: SPHERE_SCALES[i % SPHERE_SCALES.length],
 }));
 
-type SphereProps = {
-  vec?: THREE.Vector3;
-  scale: number;
+const POINTER_RADIUS = 2.1;
+const DAMPING = 1.6;
+const RESTITUTION = 0.25;
+const MAX_SPEED = 24;
+const ATTRACTION = 18;
+const Y_ATTRACTION_MULT = 3;
+
+type SimulationProps = {
   geometry: THREE.SphereGeometry;
-  material: THREE.MeshPhysicalMaterial;
+  materials: THREE.MeshPhysicalMaterial[];
   isActive: boolean;
-  initialPosition: [number, number, number];
 };
 
-function SphereGeo({
-  vec = new THREE.Vector3(),
-  scale,
-  geometry,
-  material,
-  isActive,
-  initialPosition,
-}: SphereProps) {
-  const api = useRef<RapierRigidBody | null>(null);
+function SphereSimulation({ geometry, materials, isActive }: SimulationProps) {
+  const meshRefs = useRef<(THREE.Mesh | null)[]>([]);
+  const pointerPos = useRef(new THREE.Vector3(100, 100, 100));
+  const prevPointerPos = useRef(new THREE.Vector3(100, 100, 100));
 
-  useFrame((_state, delta) => {
-    if (!isActive || !api.current) return;
-    delta = Math.min(0.1, delta);
-    const impulse = vec
-      .copy(api.current.translation())
-      .normalize()
-      .multiplyScalar(-50 * delta * scale);
-    impulse.y *= 3;
-
-    api.current.applyImpulse(impulse, true);
-  });
-
-  return (
-    <RigidBody
-      linearDamping={0.75}
-      angularDamping={0.15}
-      friction={0.2}
-      position={initialPosition}
-      ref={api}
-      colliders={false}
-    >
-      <BallCollider args={[scale]} />
-      <CylinderCollider
-        rotation={[Math.PI / 2, 0, 0]}
-        position={[0, 0, 1.2 * scale]}
-        args={[0.15 * scale, 0.275 * scale]}
-      />
-      <mesh
-        castShadow
-        receiveShadow
-        scale={scale}
-        geometry={geometry}
-        material={material}
-        rotation={[0.3, 1, 1]}
-      />
-    </RigidBody>
+  const scratch = useMemo(
+    () => ({
+      target: new THREE.Vector3(),
+      dir: new THREE.Vector3(),
+      diff: new THREE.Vector3(),
+      normal: new THREE.Vector3(),
+      pointerVel: new THREE.Vector3(),
+    }),
+    []
   );
-}
 
-type PointerProps = {
-  vec?: THREE.Vector3;
-  isActive: boolean;
-};
+  const bodies = useMemo(
+    () =>
+      SPHERES.map(({ scale }) => ({
+        radius: scale,
+        invMass: 1 / (scale * scale),
+        position: new THREE.Vector3(
+          THREE.MathUtils.randFloatSpread(20),
+          THREE.MathUtils.randFloatSpread(20) - 25,
+          THREE.MathUtils.randFloatSpread(20) - 10
+        ),
+        velocity: new THREE.Vector3(),
+      })),
+    []
+  );
 
-function Pointer({ vec = new THREE.Vector3(), isActive }: PointerProps) {
-  const ref = useRef<RapierRigidBody>(null);
+  useFrame(({ pointer, viewport }, rawDelta) => {
+    if (!isActive) return;
+    const dt = Math.min(0.05, rawDelta);
+    if (dt <= 0) return;
 
-  useFrame(({ pointer, viewport }) => {
-    if (!isActive || !ref.current) return;
-    const targetVec = vec.lerp(
-      new THREE.Vector3(
-        (pointer.x * viewport.width) / 2,
-        (pointer.y * viewport.height) / 2,
-        0
-      ),
-      0.2
+    const { target, dir, diff, normal, pointerVel } = scratch;
+
+    // Smoothly track pointer in world space on z = 0 plane
+    target.set(
+      (pointer.x * viewport.width) / 2,
+      (pointer.y * viewport.height) / 2,
+      0
     );
-    ref.current.setNextKinematicTranslation(targetVec);
+    prevPointerPos.current.copy(pointerPos.current);
+    pointerPos.current.lerp(target, 0.2);
+    pointerVel
+      .copy(pointerPos.current)
+      .sub(prevPointerPos.current)
+      .divideScalar(dt);
+    // Avoid huge impulse on the very first frame pointer enters from (100, 100, 100)
+    if (pointerVel.lengthSq() > 2500) pointerVel.set(0, 0, 0);
+
+    const dampingFactor = Math.exp(-DAMPING * dt);
+
+    // 1. Apply central attraction, damping, and integrate positions
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      const len = b.position.length();
+      if (len > 0.001) {
+        dir.copy(b.position).multiplyScalar(-1 / len);
+        dir.y *= Y_ATTRACTION_MULT;
+        b.velocity.addScaledVector(dir, ATTRACTION * dt);
+      }
+
+      b.velocity.multiplyScalar(dampingFactor);
+      const speedSq = b.velocity.lengthSq();
+      if (speedSq > MAX_SPEED * MAX_SPEED) {
+        b.velocity.multiplyScalar(MAX_SPEED / Math.sqrt(speedSq));
+      }
+
+      b.position.addScaledVector(b.velocity, dt);
+    }
+
+    // 2. Resolve pointer repulsion and sphere-to-sphere collisions (2 iterations for stability)
+    for (let iter = 0; iter < 2; iter++) {
+      for (let i = 0; i < bodies.length; i++) {
+        const b = bodies[i];
+        diff.copy(b.position).sub(pointerPos.current);
+        const minPointerDist = b.radius + POINTER_RADIUS;
+        const distSq = diff.lengthSq();
+        if (distSq < minPointerDist * minPointerDist) {
+          const dist = Math.sqrt(distSq);
+          if (dist > 0.0001) {
+            normal.copy(diff).divideScalar(dist);
+          } else {
+            normal.set(1, 0, 0);
+          }
+          const overlap = minPointerDist - dist;
+          b.position.addScaledVector(normal, overlap);
+          if (iter === 0) {
+            const pSpeed = Math.max(0, pointerVel.dot(normal));
+            b.velocity.addScaledVector(normal, overlap * 16 + pSpeed * 0.35);
+          }
+        }
+      }
+
+      for (let i = 0; i < bodies.length; i++) {
+        const a = bodies[i];
+        for (let j = i + 1; j < bodies.length; j++) {
+          const b = bodies[j];
+          diff.copy(b.position).sub(a.position);
+          const minDist = a.radius + b.radius;
+          const distSq = diff.lengthSq();
+          if (distSq >= minDist * minDist) continue;
+
+          const dist = Math.sqrt(distSq);
+          if (dist > 0.0001) {
+            normal.copy(diff).divideScalar(dist);
+          } else {
+            normal.set(1, 0, 0);
+          }
+
+          const overlap = minDist - dist;
+          const totalInvMass = a.invMass + b.invMass;
+          const aRatio = a.invMass / totalInvMass;
+          const bRatio = b.invMass / totalInvMass;
+
+          a.position.addScaledVector(normal, -overlap * aRatio);
+          b.position.addScaledVector(normal, overlap * bRatio);
+
+          if (iter === 0) {
+            const rvx = b.velocity.x - a.velocity.x;
+            const rvy = b.velocity.y - a.velocity.y;
+            const rvz = b.velocity.z - a.velocity.z;
+            const velAlongNormal =
+              rvx * normal.x + rvy * normal.y + rvz * normal.z;
+
+            if (velAlongNormal < 0) {
+              const impulse =
+                (-(1 + RESTITUTION) * velAlongNormal) / totalInvMass;
+              a.velocity.addScaledVector(normal, -impulse * a.invMass);
+              b.velocity.addScaledVector(normal, impulse * b.invMass);
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Sync meshes
+    for (let i = 0; i < bodies.length; i++) {
+      const mesh = meshRefs.current[i];
+      if (!mesh) continue;
+      const b = bodies[i];
+      mesh.position.copy(b.position);
+      mesh.rotation.y += b.velocity.x * 0.04 * dt;
+      mesh.rotation.x -= b.velocity.y * 0.04 * dt;
+    }
   });
 
   return (
-    <RigidBody
-      position={[100, 100, 100]}
-      type="kinematicPosition"
-      colliders={false}
-      ref={ref}
-    >
-      <BallCollider args={[2]} />
-    </RigidBody>
+    <>
+      {bodies.map((b, i) => (
+        <mesh
+          key={i}
+          ref={(el) => {
+            meshRefs.current[i] = el;
+          }}
+          castShadow
+          receiveShadow
+          scale={b.radius}
+          position={[b.position.x, b.position.y, b.position.z]}
+          geometry={geometry}
+          material={materials[i % materials.length]}
+          rotation={[0.3, 1, 1]}
+        />
+      ))}
+    </>
   );
 }
 
@@ -154,16 +240,6 @@ const TechStack = () => {
     return { textures: loadedTextures, materials: createdMaterials };
   }, []);
 
-  const initialPositions = useMemo<[number, number, number][]>(
-    () =>
-      SPHERES.map(() => [
-        THREE.MathUtils.randFloatSpread(20),
-        THREE.MathUtils.randFloatSpread(20) - 25,
-        THREE.MathUtils.randFloatSpread(20) - 10,
-      ]),
-    []
-  );
-
   useEffect(() => {
     return () => {
       geometry.dispose();
@@ -197,19 +273,11 @@ const TechStack = () => {
           shadow-mapSize={[512, 512]}
         />
         <directionalLight position={[0, 5, -4]} intensity={2} />
-        <Physics gravity={[0, 0, 0]} paused={!isActive}>
-          <Pointer isActive={isActive} />
-          {SPHERES.map((props, i) => (
-            <SphereGeo
-              key={i}
-              {...props}
-              geometry={geometry}
-              material={materials[i % materials.length]}
-              initialPosition={initialPositions[i]}
-              isActive={isActive}
-            />
-          ))}
-        </Physics>
+        <SphereSimulation
+          geometry={geometry}
+          materials={materials}
+          isActive={isActive}
+        />
         <Environment
           files="/models/char_enviorment.hdr"
           environmentIntensity={0.5}
