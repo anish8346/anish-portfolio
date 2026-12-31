@@ -6,9 +6,10 @@ const About = () => {
       <div className="about-me">
         <h3 className="title">About Me</h3>
         <p className="para">
-          Lorem ipsum dolor sit amet consectetur adipisicing elit. Hic quis
-          dolores numquam iusto Ratione earum ducimus autem id iure pariatur
-          dolorum quae maiores.
+          Computer Science undergraduate (B.Tech 2027, CGPA 7.40/10.0) building
+          full-stack apps with React, TypeScript, Node.js, Express.js,
+          PostgreSQL &amp; Prisma ORM, plus agentic RAG systems with Python,
+          LangChain &amp; FAISS. International AI Summer School winner.
         </p>
       </div>
     </div>
