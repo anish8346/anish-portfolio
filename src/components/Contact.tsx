@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { MdArrowOutward } from "react-icons/md";
 import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
@@ -18,7 +18,9 @@ const navLinks = [
 ];
 
 const Contact = () => {
+  const footerRef = useRef<HTMLElement>(null);
   const brandStageRef = useRef<HTMLDivElement>(null);
+  const wordmarkRef = useRef<HTMLDivElement>(null);
 
   useGSAP(
     () => {
@@ -132,6 +134,154 @@ const Contact = () => {
     { scope: brandStageRef }
   );
 
+  // Hover: letter under cursor thins out, neighbours follow on a Gaussian curve, all spring back
+  useEffect(() => {
+    const foot = footerRef.current;
+    const el = wordmarkRef.current;
+    if (!foot || !el) return;
+
+    const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const REST = 600;
+    const THIN = 100;
+    const REACH = 0.085;
+    const STIFF = 190;
+    const DAMP = 10;
+
+    const letterEls = Array.from(
+      el.querySelectorAll<HTMLSpanElement>(".wordmark-char:not(.wordmark-space)")
+    );
+    if (!letterEls.length) return;
+
+    const all = letterEls.map((l) => ({
+      l,
+      w: REST,
+      v: 0,
+      shown: REST,
+      x: 0,
+    }));
+
+    let px: number | null = null;
+    let raf = 0;
+    let last = 0;
+    let disposed = false;
+    let lastMeasuredWidth = -1;
+
+    // Batch writes -> reads -> writes so layout is calculated once, using resting weight positions
+    // (offsetLeft/offsetWidth ignore the GSAP wave transform on each letter)
+    const measure = () => {
+      if (disposed) return;
+      all.forEach((a) => {
+        a.l.style.fontWeight = String(REST);
+      });
+      all.forEach((a) => {
+        const left =
+          a.l.offsetParent === el
+            ? a.l.offsetLeft
+            : a.l.offsetLeft - el.offsetLeft;
+        a.x = left + a.l.offsetWidth / 2;
+      });
+      all.forEach((a) => {
+        a.l.style.fontWeight = String(a.shown);
+      });
+      lastMeasuredWidth = el.offsetWidth;
+    };
+
+    const step = (now: number) => {
+      raf = 0;
+      const s = el.offsetWidth * REACH;
+      if (!s) return;
+
+      const dt = last ? Math.min(0.04, (now - last) / 1000) : 1 / 60;
+      const n = Math.ceil(dt * 240);
+      const h = dt / n;
+      last = now;
+      let moving = false;
+
+      for (const a of all) {
+        const goal =
+          px === null
+            ? REST
+            : REST - (REST - THIN) * Math.exp(-(((px - a.x) / s) ** 2) / 2);
+
+        if (calm) {
+          a.w = goal;
+        } else {
+          for (let i = 0; i < n; i++) {
+            a.v += (STIFF * (goal - a.w) - DAMP * a.v) * h;
+            a.w += a.v * h;
+          }
+        }
+
+        if (Math.abs(goal - a.w) > 0.5 || Math.abs(a.v) > 2) {
+          moving = true;
+        } else {
+          a.w = goal;
+          a.v = 0;
+        }
+
+        const show = Math.round(Math.min(900, Math.max(100, a.w)));
+        if (show !== a.shown) {
+          a.shown = show;
+          a.l.style.fontWeight = String(show);
+        }
+      }
+
+      if (moving) raf = requestAnimationFrame(step);
+    };
+
+    const wake = () => {
+      if (!raf) {
+        last = 0;
+        raf = requestAnimationFrame(step);
+      }
+    };
+
+    const track = (e: PointerEvent) => {
+      const r = el.getBoundingClientRect();
+      const on = e.clientY > r.top + r.height * 0.08 && e.clientY < r.bottom;
+      const to = on ? e.clientX - r.left : null;
+      if (to !== px) {
+        px = to;
+        wake();
+      }
+    };
+
+    const off = () => {
+      if (px !== null) {
+        px = null;
+        wake();
+      }
+    };
+
+    measure();
+
+    const ro = new ResizeObserver(() => {
+      if (el.offsetWidth !== lastMeasuredWidth) measure();
+    });
+    ro.observe(el);
+    document.fonts?.ready.then(measure);
+
+    foot.addEventListener("pointermove", track, { passive: true });
+    foot.addEventListener("pointerdown", track, { passive: true });
+    foot.addEventListener("pointerleave", off);
+    foot.addEventListener("pointercancel", off);
+    window.addEventListener("scroll", off, { passive: true });
+
+    return () => {
+      disposed = true;
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+      foot.removeEventListener("pointermove", track);
+      foot.removeEventListener("pointerdown", track);
+      foot.removeEventListener("pointerleave", off);
+      foot.removeEventListener("pointercancel", off);
+      window.removeEventListener("scroll", off);
+      all.forEach((a) => {
+        a.l.style.fontWeight = "";
+      });
+    };
+  }, []);
+
   const handleNavClick = (
     e: React.MouseEvent<HTMLAnchorElement>,
     target: string
@@ -143,7 +293,7 @@ const Contact = () => {
   };
 
   return (
-    <footer className="contact-section" id="contact">
+    <footer className="contact-section" id="contact" ref={footerRef}>
       <div className="contact-inner">
         <div className="contact-grid">
           <div className="contact-cta">
@@ -235,7 +385,11 @@ const Contact = () => {
       </div>
 
       <div className="contact-brand-stage" ref={brandStageRef}>
-        <div className="contact-wordmark" aria-label={WORDMARK_TEXT}>
+        <div
+          className="contact-wordmark"
+          aria-label={WORDMARK_TEXT}
+          ref={wordmarkRef}
+        >
           {Array.from(WORDMARK_TEXT).map((char, index) =>
             char === " " ? (
               <span
